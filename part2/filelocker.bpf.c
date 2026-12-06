@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// filelocker BPF program (OS HW3, Part 2).
+// Based on the "bad-bpf" project by pathtofile (BSD-3-Clause):
+//   https://github.com/pathtofile/bad-bpf
+//
+// DISCLAIMER: Provided for educational purposes only, to demonstrate how eBPF
+// can observe and tamper with user-space I/O. Run it only inside this course's
+// sandboxed guest.
+#include "vmlinux.h"
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include "filelocker.h"
+
+char LICENSE[] SEC("license") = "Dual BSD/GPL";
+
+/* ========================================================================
+ * Everything below the maps and globals is yours to write. Fill in each TODO.
+ *
+ * Big picture: when any process opens the locked file, replace what its
+ * read() returns with a fixed payload, UNLESS the caller's UID has unlocked
+ * the file by writing the passphrase. 
+ * ===================================================================== */
+
+/* ------------------------------------------------------------------ maps */
+
+// Ringbuffer map to pass event messages from the kernel to user space.
+struct {
+  __uint(type, BPF_MAP_TYPE_RINGBUF);
+  __uint(max_entries, 256 * 1024);
+} rb SEC(".maps");
+
+// Per-caller (pid_tgid) -> file descriptor returned by openat() for the
+// locked file. Written across the openat enter/exit pair.
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 8192);
+  __type(key, size_t);
+  __type(value, unsigned int);
+} map_fds SEC(".maps");
+
+// Per-caller (pid_tgid) -> user-space buffer address passed to read().
+// Written on read enter, consumed on read exit.
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 8192);
+  __type(key, size_t);
+  __type(value, long unsigned int);
+} map_buff_addrs SEC(".maps");
+
+// UID -> whitelisted flag. A UID present here has unlocked the file and its
+// reads are left untouched.
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 8192);
+  __type(key, int);
+  __type(value, unsigned short);
+} map_whitelist_uid SEC(".maps");
+
+/* --------------------------------------------------------------- globals */
+
+// Payload shown instead of the real file contents.
+const volatile int payload_len = 0;
+const volatile char payload[max_payload_len];
+
+// Name of the file to lock (compared against the openat() path argument).
+const volatile int locked_filename_len = 0;
+const volatile char locked_filename[max_locked_filename_len];
+
+// Passphrase that unlocks the file for the calling UID.
+const volatile int unlock_passwd_len = 0;
+const volatile char unlock_passwd[max_unlock_passwd_len];
+
+/* ----------------------------------------------------------------- hooks */
+
+SEC("tp/syscalls/sys_enter_openat")
+int handle_openat_enter(struct trace_event_raw_sys_enter *ctx) {
+  // TODO:
+  //   Read the path argument (ctx->args[1], a user-space pointer) and compare
+  //   it against `locked_filename`, byte-by-byte. 
+  //   If it is NOT the locked file (i.e. filename mismatched), return 0.
+  //   If it IS the locked file, create an temporary entry in map_fds 
+  //    keyed by the current pid_tgid.
+  return 0;
+}
+
+SEC("tp/syscalls/sys_exit_openat")
+int handle_openat_exit(struct trace_event_raw_sys_exit *ctx) {
+  // TODO:
+  //   If this caller's pid_tgid is in map_fds as an temporary entry 
+  //    (i.e. it just opened the locked file), store the returned file 
+  //    descriptor (ctx->ret) as the map value.
+  //   Otherwise return 0.
+  return 0;
+}
+
+SEC("tp/syscalls/sys_enter_read")
+int handle_read_enter(struct trace_event_raw_sys_enter *ctx) {
+  // TODO:
+  //   Decide whether this read() should be masked, and if so record buffer address.
+  //     1. Look up the caller's locked fd in map_fds; if absent, return 0.
+  //     2. If the caller's UID is in map_whitelist_uid, return 0.
+  //     3. Only act when the read()'s fd is the locked fd.
+  //     4. Save the read buffer address in map_buff_addrs keyed by pid_tgid
+  return 0;
+}
+
+SEC("tp/syscalls/sys_enter_write")
+int handle_write_enter(struct trace_event_raw_sys_enter *ctx) {
+  // TODO:
+  //   Detect the unlock passphrase being written by `echo`.
+  //     1. If unlock_passwd_len <= 0, return 0.
+  //     2. Restrict to writes coming from `echo` or the `bash` builtin:
+  //        (hint: using bpf_get_current_comm and require it to be "echo" or "bash".)
+  //     3. Read the write payload and compare its first
+  //        unlock_passwd_len bytes against `unlock_passwd`.
+  //     4. When match, add the caller's UID to map_whitelist_uid, then
+  //        emit an EVENT_WHITELIST event on the `rb` ring buffer 
+  //        (see struct event in filelocker.h).
+  return 0;
+}
+
+SEC("tp/syscalls/sys_exit_read")
+int handle_read_exit(struct trace_event_raw_sys_exit *ctx) {
+  // TODO:
+  //   1. Look up this pid_tgid in map_buff_addrs; if absent, return 0.
+  //      Remove the entry once used, so later reads are not matched again.
+  //   2. Read ctx->ret once; if it is <= 0, return 0.
+  //   3. Rewrite the first payload_len bytes of read buffer with `payload`
+  //      and set the rest of bytes to NUL.
+  //      (Note: It is guaranteed that payload_len <= ctx->ret <= max_payload_len.)
+  //   4. Write it back with bpf_probe_write_user. Only ever write as many
+  //      bytes as the read() returned.
+  //      (hint: To write, using bpf_probe_write_user. For the len parameter
+  //        you may need to explicitly clamp the value into [1, max_payload_len]
+  //        in order to satisfy the verifier.)
+  //   5. Emit an EVENT_BLOCK_READ event on `rb`.
+  return 0;
+}
+
+SEC("tp/syscalls/sys_enter_close")
+int handle_close_enter(struct trace_event_raw_sys_enter *ctx) {
+  // TODO:
+  //   If this pid_tgid is one we were tracking (present in map_fds) AND the
+  //   fd being closed (ctx->args[0]) is the recorded locked fd, delete its
+  //   entries from map_fds and map_buff_addrs to clean up. Otherwise
+  //   return 0 (closing an unrelated fd must not drop the lock).
+  return 0;
+}
