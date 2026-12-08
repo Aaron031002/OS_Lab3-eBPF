@@ -74,24 +74,42 @@ const volatile char unlock_passwd[max_unlock_passwd_len];
 
 /* ----------------------------------------------------------------- hooks */
 
-SEC("tp/syscalls/sys_enter_openat")
-int handle_openat_enter(struct trace_event_raw_sys_enter *ctx) {
+SEC("tp/syscalls/sys_enter_openat")   // triggered when a process calls openat() syscall (open a file)
+int handle_openat_enter(struct trace_event_raw_sys_enter *ctx)  // monitor if locked file is opened
+{
   // TODO:
   //   Read the path argument (ctx->args[1], a user-space pointer) and compare
   //   it against `locked_filename`, byte-by-byte. 
   //   If it is NOT the locked file (i.e. filename mismatched), return 0.
   //   If it IS the locked file, create an temporary entry in map_fds 
   //    keyed by the current pid_tgid.
-  return 0;
+  const char *filename = (const char *)ctx->args[1];  // user-space pointer to the filename (user-space opening file)
+  char filename_buf[max_locked_filename_len];
+  bpf_probe_read_user_str(filename_buf, sizeof(filename_buf), filename);
+
+  if (bpf_strncmp(filename_buf, sizeof(filename_buf), locked_filename) == 0) {  // filename matched, record which process is opening the locked file
+      size_t pid_tgid = bpf_get_current_pid_tgid();
+      unsigned int temp_fd = 0;   // temporary entry, will be updated in handle_openat_exit
+      bpf_map_update_elem(&map_fds, &pid_tgid, &temp_fd, BPF_ANY);
+  }
+    
+  return 0;   // filename mismatched, do nothing (do not want to track this file)
 }
 
-SEC("tp/syscalls/sys_exit_openat")
+SEC("tp/syscalls/sys_exit_openat")  // triggered when a process closes a file (use close())
 int handle_openat_exit(struct trace_event_raw_sys_exit *ctx) {
   // TODO:
   //   If this caller's pid_tgid is in map_fds as an temporary entry 
   //    (i.e. it just opened the locked file), store the returned file 
   //    descriptor (ctx->ret) as the map value.
   //   Otherwise return 0.
+  size_t pid_tgid = bpf_get_current_pid_tgid();
+  unsigned int *fd_ptr = bpf_map_lookup_elem(&map_fds, &pid_tgid);
+  if (fd_ptr) {
+    unsigned int fd = (unsigned int)ctx->ret;
+    bpf_map_update_elem(&map_fds, &pid_tgid, &fd, BPF_ANY);
+  }
+
   return 0;
 }
 
