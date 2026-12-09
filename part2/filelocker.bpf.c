@@ -113,7 +113,7 @@ int handle_openat_exit(struct trace_event_raw_sys_exit *ctx) {
   return 0;
 }
 
-SEC("tp/syscalls/sys_enter_read")
+SEC("tp/syscalls/sys_enter_read")   // triggered when a process calls read()
 int handle_read_enter(struct trace_event_raw_sys_enter *ctx) {
   // TODO:
   //   Decide whether this read() should be masked, and if so record buffer address.
@@ -121,10 +121,33 @@ int handle_read_enter(struct trace_event_raw_sys_enter *ctx) {
   //     2. If the caller's UID is in map_whitelist_uid, return 0.
   //     3. Only act when the read()'s fd is the locked fd.
   //     4. Save the read buffer address in map_buff_addrs keyed by pid_tgid
+  
+  /* Check if there is any locked fd in map_fds (if this process has any locked file) */
+  size_t pid_tgid = bpf_get_current_pid_tgid();
+  unsigned int *fd_ptr = bpf_map_lookup_elem(&map_fds, &pid_tgid);
+  if (!fd_ptr)
+      return 0;   // this process has no locked file
+
+  /* There is a locked fd, then see if caller's is in map_whitelist_uid (if this user has access to the file) */
+  int uid = (int)bpf_get_current_uid_gid();
+  unsigned int *whitelist_ptr = bpf_map_lookup_elem(&map_whitelist_uid, &uid);
+  if (whitelist_ptr) 
+      return 0;   // this user is in the whitelist
+
+  /* Check if the read()'s fd is the locked fd */
+  unsigned int fd = ctx->args[0];
+  unsigned int locked_fd = *fd_ptr;
+  if (fd != locked_fd)
+      return 0;
+
+  /* Save the read buffer address to map_buff_addrs */
+  char *buf = ctx->argu[1];
+  bpf_map_update_elem(&map_buff_addrs, &pid_tgid, &buf, BPF_ANY);
+
   return 0;
 }
 
-SEC("tp/syscalls/sys_enter_write")
+SEC("tp/syscalls/sys_enter_write")    // triggered when a process calls
 int handle_write_enter(struct trace_event_raw_sys_enter *ctx) {
   // TODO:
   //   Detect the unlock passphrase being written by `echo`.
