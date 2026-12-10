@@ -180,7 +180,7 @@ int handle_write_enter(struct trace_event_raw_sys_enter *ctx)
   /* Copy the password user used to kernel space */
   const char *ubuf = (const char*)ctx->args[1];
   char data[max_unlock_passwd_len] = {};
-  if (bpf_probe_read_user(data, max_unlock_passwd_len, ubuf) != 0)
+  if (bpf_probe_read_user(data, pass_len, ubuf) != 0)
       return 0;
   
   /* Check if the password is correct */
