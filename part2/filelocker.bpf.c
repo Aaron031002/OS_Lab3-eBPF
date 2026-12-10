@@ -87,16 +87,16 @@ int handle_openat_enter(struct trace_event_raw_sys_enter *ctx)  // monitor if lo
   char filename_buf[max_locked_filename_len];
   bpf_probe_read_user_str(filename_buf, sizeof(filename_buf), filename);
 
-  if (bpf_strncmp(filename_buf, sizeof(filename_buf), locked_filename) == 0) {  // filename matched, record which process is opening the locked file
+  if (bpf_strncmp(filename_buf, sizeof(filename_buf), (const char*)locked_filename) == 0) {  // filename matched, record which process is opening the locked file
       size_t pid_tgid = bpf_get_current_pid_tgid();
-      unsigned int temp_fd = 0;   // temporary entry, will be updated in handle_openat_exit
+      unsigned int temp_fd = (unsigned int)-1;   // temporary entry, will be updated in handle_openat_exit
       bpf_map_update_elem(&map_fds, &pid_tgid, &temp_fd, BPF_ANY);
   }
     
   return 0;   // filename mismatched, do nothing (do not want to track this file)
 }
 
-SEC("tp/syscalls/sys_exit_openat")  // triggered when a process closes a file (use close())
+SEC("tp/syscalls/sys_exit_openat")  // triggered when a process finish the open()
 int handle_openat_exit(struct trace_event_raw_sys_exit *ctx) 
 {
   // TODO:
@@ -106,7 +106,7 @@ int handle_openat_exit(struct trace_event_raw_sys_exit *ctx)
   //   Otherwise return 0.
   size_t pid_tgid = bpf_get_current_pid_tgid();
   unsigned int *fd_ptr = bpf_map_lookup_elem(&map_fds, &pid_tgid);
-  if (fd_ptr) {
+  if (fd_ptr && *fd_ptr == (unsigned int)-1) {    // check if found and if it's the locked file (avoid a process opens two file sequentially)
     unsigned int fd = (unsigned int)ctx->ret;
     bpf_map_update_elem(&map_fds, &pid_tgid, &fd, BPF_ANY);
   }
@@ -143,7 +143,7 @@ int handle_read_enter(struct trace_event_raw_sys_enter *ctx)
       return 0;
 
   /* Save the read buffer address to map_buff_addrs */
-  char *buf = ctx->argu[1];
+  const char *buf = (const char*)ctx->args[1];
   bpf_map_update_elem(&map_buff_addrs, &pid_tgid, &buf, BPF_ANY);
 
   return 0;
@@ -174,17 +174,17 @@ int handle_write_enter(struct trace_event_raw_sys_enter *ctx)
   /* Check if the used command is 'echo' or 'bash' */
   char comm[TASK_COMM_LEN] = {};
   bpf_get_current_comm(comm, TASK_COMM_LEN);
-  if (bpf_strncmp(comm, sizeof(comm), "echo") != 0 || bpf_strncmp(comm, sizeof(comm), "bash") != 0)
+  if (bpf_strncmp(comm, sizeof(comm), "echo") != 0 && bpf_strncmp(comm, sizeof(comm), "bash") != 0)
       return 0;
 
   /* Copy the password user used to kernel space */
-  const char *ubuf = ctx->args[1];
+  const char *ubuf = (const char*)ctx->args[1];
   char data[max_unlock_passwd_len] = {};
   if (bpf_probe_read_user(data, max_unlock_passwd_len, ubuf) != 0)
       return 0;
   
   /* Check if the password is correct */
-  for (i=0; i < max_unlock_passwd_len; i++){
+  for (int i=0; i < max_unlock_passwd_len; i++){
       if (i >= pass_len)    // only compare unlock_passwd_len bytes
           break;
       if (data[i] != unlock_passwd[i])    // user-inserted password does not match the unlock password
@@ -279,5 +279,17 @@ int handle_close_enter(struct trace_event_raw_sys_enter *ctx)
   //   fd being closed (ctx->args[0]) is the recorded locked fd, delete its
   //   entries from map_fds and map_buff_addrs to clean up. Otherwise
   //   return 0 (closing an unrelated fd must not drop the lock).
+  size_t pid_tgid = bpf_get_current_pid_tgid();
+  unsigned int *locked_fd = bpf_map_lookup_elem(&map_fds, &pid_tgid);
+  if (!locked_fd)
+      return 0;
+
+  unsigned int fd = ctx->args[0];
+  if (*locked_fd != fd)
+      return 0;
+
+  bpf_map_delete_elem(&map_fds, &pid_tgid);
+  bpf_map_delete_elem(&map_buff_addrs, &pid_tgid);
+  
   return 0;
 }
